@@ -2,8 +2,8 @@
    CONFIG
    ============================================================ */
 const BASE_POLL_MS  = 200;
-const MAP_FILE      = 'static_map.json';
-const STATE_FILE    = 'state.json';
+const MAP_FILE      = 'http://localhost:8080/static_map.json';
+const STATE_FILE    = 'http://localhost:8080/state.json';
 const LOGICAL_W     = 1100;
 const LOGICAL_H     = 500;
 const ROAD_CAPACITY = 15;
@@ -74,7 +74,8 @@ function setStatus(status) {
   text.textContent     = status.toUpperCase();
 }
 
-function startSim() {
+async function startSim() {
+  await loadMap();
   simRunning = true;
   simPaused  = false;
   setStatus('running');
@@ -126,6 +127,9 @@ function resetSim() {
   document.getElementById('timeline-time-display').textContent = 'T+0';
   document.getElementById('vehicle-count-live').textContent = '0 vehicles active';
   setEmergencyIndicator(false);
+  fetch('http://localhost:8080/reset', { method: 'POST' }).catch(() => {});
+  mapData = null;
+  loadMap();
 }
 
 function schedulePoll() {

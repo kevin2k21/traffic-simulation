@@ -1,15 +1,21 @@
 {
-  "name": "Highway Merge",
+  "name": "Emergency Corridor",
   "roads": [
-    { "id": 0, "capacity": 25, "max_speed": 60, "congestion_threshold": 18, "length": 100, "inter_in": -1, "inter_out": 0, "path": [{"x": 50, "y": 225}, {"x": 350, "y": 225}] },
-    { "id": 1, "capacity": 15, "max_speed": 50, "congestion_threshold": 10, "length": 80, "inter_in": -1, "inter_out": 0, "path": [{"x": 50, "y": 350}, {"x": 350, "y": 225}] },
-    { "id": 2, "capacity": 30, "max_speed": 60, "congestion_threshold": 22, "length": 120, "inter_in": 0, "inter_out": -1, "path": [{"x": 350, "y": 225}, {"x": 800, "y": 225}] }
+    { "id": 0, "capacity": 20, "max_speed": 50, "congestion_threshold": 12, "length": 100, "inter_in": -1, "inter_out": 0, "path": [{"x": 100, "y": 200}, {"x": 350, "y": 200}] },
+    { "id": 1, "capacity": 20, "max_speed": 50, "congestion_threshold": 12, "length": 100, "inter_in": 0, "inter_out": 1, "path": [{"x": 450, "y": 200}, {"x": 700, "y": 200}] },
+    { "id": 2, "capacity": 20, "max_speed": 50, "congestion_threshold": 12, "length": 100, "inter_in": 1, "inter_out": -1, "path": [{"x": 800, "y": 200}, {"x": 1050, "y": 200}] },
+    { "id": 3, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 80, "inter_in": -1, "inter_out": 0, "path": [{"x": 400, "y": 50}, {"x": 400, "y": 150}] },
+    { "id": 4, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 80, "inter_in": 0, "inter_out": -1, "path": [{"x": 400, "y": 250}, {"x": 400, "y": 400}] },
+    { "id": 5, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 80, "inter_in": -1, "inter_out": 1, "path": [{"x": 750, "y": 50}, {"x": 750, "y": 150}] },
+    { "id": 6, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 80, "inter_in": 1, "inter_out": -1, "path": [{"x": 750, "y": 250}, {"x": 750, "y": 400}] }
   ],
   "intersections": [
-    { "id": 0, "incoming": [0, 1], "outgoing": [2], "x": 350, "y": 225 }
+    { "id": 0, "incoming": [0, 3], "outgoing": [1, 4], "x": 400, "y": 200 },
+    { "id": 1, "incoming": [1, 5], "outgoing": [2, 6], "x": 750, "y": 200 }
   ],
   "spawnRules": [
-    { "source": 0, "dest": 2, "weight": 6, "zone": "highway" },
-    { "source": 1, "dest": 2, "weight": 4, "zone": "ramp" }
+    { "source": 0, "dest": 2, "weight": 5, "zone": "main" },
+    { "source": 3, "dest": 4, "weight": 2, "zone": "cross" },
+    { "source": 5, "dest": 6, "weight": 2, "zone": "cross" }
   ]
 }

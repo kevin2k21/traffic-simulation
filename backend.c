@@ -4,6 +4,11 @@
 #include <time.h>
 #include <math.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
 #include "cJSON.h"
 
 #define MAX_ROADS           50
@@ -122,6 +127,9 @@ static int num_spawn_rules = 0;
 static int next_vehicle_id = 1;
 static int current_time = 0;
 static int total_waiting_sum = 0;
+
+static int server_fd       = -1;
+static int reset_requested = 0;
 
 static int route_cache[MAX_ROADS][MAX_ROADS][MAX_ROADS];
 static int route_cache_lengths[MAX_ROADS][MAX_ROADS];
@@ -360,15 +368,39 @@ static int road_has_green(int rid) {
     return (inter->incoming_roads[inter->current_signal_index] == rid);
 }
 
+static float traffic_phase_factor() {
+    if (current_time <= 60)  return 0.25f;
+    if (current_time <= 180) return 0.55f;
+    if (current_time <= 360) return 0.80f;
+    return 1.0f;
+}
+
 // Probabilistic Spawn
 void addVehicles() {
     int total_weight = 0;
     for(int i=0; i<num_spawn_rules; i++) total_weight += spawn_rules[i].weight;
     if(total_weight == 0) return;
     
-    // Spawn 1 to 3 normal vehicles
-    int spawns = 1 + rand() % 3;
-    int add_emergency = (rand() % 100 < 5); // 5% chance
+    // Ramp spawn rate over time: light → medium → heavy → peak
+    int spawns, emergency_chance;
+    if (current_time <= 60) {
+        // Phase 1 (~6s): trickle — 30% chance of 1 vehicle
+        spawns          = (rand() % 100 < 30) ? 1 : 0;
+        emergency_chance = 0;
+    } else if (current_time <= 180) {
+        // Phase 2 (~18s): light flow — 1-2 vehicles
+        spawns          = 1 + rand() % 2;
+        emergency_chance = 2;
+    } else if (current_time <= 360) {
+        // Phase 3 (~36s): building — 2-3 vehicles
+        spawns          = 2 + rand() % 2;
+        emergency_chance = 4;
+    } else {
+        // Phase 4 (36s+): peak congestion — 3-5 vehicles
+        spawns          = 3 + rand() % 3;
+        emergency_chance = 7;
+    }
+    int add_emergency = (rand() % 100 < emergency_chance) ? 1 : 0;
     
     for(int a=0; a<spawns + add_emergency; a++) {
         if(next_vehicle_id >= MAX_VEHICLES) break;
@@ -391,7 +423,9 @@ void addVehicles() {
         v->entry_time = current_time;
         v->source_road = src;
         v->destination_road = dst;
-        v->max_speed = roads[src].max_speed;
+        float spf = traffic_phase_factor();
+        v->max_speed = (int)(roads[src].max_speed * spf);
+        if (v->max_speed < 5) v->max_speed = 5;
         v->current_speed = v->max_speed;
         v->waiting_time = 0;
         v->position = 0;
@@ -514,7 +548,8 @@ void moveVehicles() {
                         road->current_vehicle_count--;
                         removed = 1;
                         v->position = 0;
-                        v->current_speed = roads[next_rid].max_speed;
+                        v->current_speed = (int)(roads[next_rid].max_speed * traffic_phase_factor());
+                        if (v->current_speed < 5) v->current_speed = 5;
                         v->current_road = next_rid;
                         v->transferred_at_time = current_time;
                         v->route_index++;
@@ -715,6 +750,129 @@ void writeStateJson() {
     fclose(f);
 }
 
+static void reset_simulation() {
+    memset(vehicles, 0, sizeof(vehicles));
+    memset(&metrics,  0, sizeof(metrics));
+    for (int i = 0; i < num_roads; i++) {
+        roads[i].current_vehicle_count = 0;
+        roads[i].congestion_level      = 0.0f;
+        roads[i].total_passed          = 0;
+        roads[i].red_wait_ticks        = 0;
+        roads[i].was_congested         = 0;
+        roads[i].was_full              = 0;
+        queue_init(&roads[i].vehicle_queue);
+    }
+    for (int i = 0; i < num_intersections; i++) {
+        intersections[i].current_signal_index   = 0;
+        intersections[i].timer                  = 0;
+        intersections[i].current_green_duration = MIN_GREEN_TICKS;
+        intersections[i].emergency_override     = 0;
+        intersections[i].emergency_road         = -1;
+    }
+    current_time      = 0;
+    next_vehicle_id   = 1;
+    total_waiting_sum = 0;
+    event_count       = 0;
+    event_head        = 0;
+    printf("[RESET] Simulation reset.\n");
+}
+
+static void init_http_server() {
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd < 0) { perror("socket"); return; }
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr = {0};
+    addr.sin_family      = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port        = htons(8080);
+    if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        perror("bind"); close(server_fd); server_fd = -1; return;
+    }
+    listen(server_fd, 16);
+    fcntl(server_fd, F_SETFL, O_NONBLOCK);
+    printf("[HTTP] Serving on http://localhost:8080\n");
+}
+
+static void http_send(int fd, int status, const char* ct, const char* body, int blen) {
+    char hdr[1024];
+    int hlen = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %d\r\n"
+        "Cache-Control: no-cache, no-store, must-revalidate\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET,POST,OPTIONS\r\n"
+        "Connection: close\r\n\r\n",
+        status, ct, blen);
+    /* write loop — a single write() may return short on large payloads */
+    int sent = 0;
+    while (sent < hlen) {
+        int n = (int)write(fd, hdr + sent, hlen - sent);
+        if (n <= 0) return;
+        sent += n;
+    }
+    sent = 0;
+    while (body && sent < blen) {
+        int n = (int)write(fd, body + sent, blen - sent);
+        if (n <= 0) return;
+        sent += n;
+    }
+    shutdown(fd, SHUT_WR);
+}
+
+static const char* mime_type(const char* path) {
+    const char* dot = strrchr(path, '.');
+    if (!dot) return "text/plain";
+    if (strcmp(dot, ".html") == 0) return "text/html";
+    if (strcmp(dot, ".css")  == 0) return "text/css";
+    if (strcmp(dot, ".js")   == 0) return "application/javascript";
+    if (strcmp(dot, ".json") == 0) return "application/json";
+    if (strcmp(dot, ".png")  == 0) return "image/png";
+    if (strcmp(dot, ".ico")  == 0) return "image/x-icon";
+    return "text/plain";
+}
+
+static void handle_http_requests() {
+    if (server_fd < 0) return;
+    for (int i = 0; i < 8; i++) {
+        struct sockaddr_in ca; socklen_t cl = sizeof(ca);
+        int cfd = accept(server_fd, (struct sockaddr*)&ca, &cl);
+        if (cfd < 0) break;
+
+        char buf[4096] = {0};
+        read(cfd, buf, sizeof(buf) - 1);
+        char method[16] = {0}, path[256] = {0};
+        sscanf(buf, "%15s %255s", method, path);
+
+        if (strcmp(method, "OPTIONS") == 0) {
+            http_send(cfd, 200, "text/plain", "", 0);
+
+        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/reset") == 0) {
+            reset_requested = 1;
+            const char* ok = "{\"ok\":true}";
+            http_send(cfd, 200, "application/json", ok, (int)strlen(ok));
+
+        } else if (strcmp(method, "GET") == 0) {
+            char clean[256];
+            strncpy(clean, path, sizeof(clean) - 1);
+            char* qs = strchr(clean, '?'); if (qs) *qs = '\0';
+
+            const char* fname = (strcmp(clean, "/") == 0) ? "index.html" : clean + 1;
+            const char* ct    = mime_type(fname);
+
+            char* content = readFile(fname);
+            if (content) {
+                http_send(cfd, 200, ct, content, (int)strlen(content));
+                free(content);
+            } else {
+                http_send(cfd, 404, "text/plain", "Not found", 9);
+            }
+        }
+        close(cfd);
+    }
+}
+
 int main(int argc, char** argv) {
     if(argc < 2) {
         printf("Usage: ./sim <map.json>\n");
@@ -726,10 +884,17 @@ int main(int argc, char** argv) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd), "cp %s static_map.json", argv[1]);
     system(cmd);
-    
+
+    init_http_server();
     printf("Simulation running. Writing to state.json continuously...\n");
-    
+
     while(1) {
+        handle_http_requests();
+        if (reset_requested) {
+            reset_requested = 0;
+            reset_simulation();
+        }
+
         current_time++;
         
         updateSignals();
