@@ -162,6 +162,20 @@ scenarioSelect.addEventListener('change', () => {
   document.getElementById('sim-map-label').textContent     = `ROAD NETWORK — ${name.toUpperCase()}`;
 });
 
+const spawnRateInput = document.getElementById('spawn-rate-input');
+
+function sendSpawnRate(rate) {
+  fetch(`http://localhost:8080/spawn-rate?rate=${rate}`, { method: 'POST' }).catch(() => {});
+}
+
+spawnRateInput.addEventListener('change', () => {
+  let rate = parseFloat(spawnRateInput.value);
+  if (isNaN(rate) || rate < 0) rate = 0;
+  if (rate > 20) rate = 20;
+  spawnRateInput.value = rate;
+  sendSpawnRate(rate);
+});
+
 /* ============================================================
    DATA FETCHING
    ============================================================ */
@@ -482,16 +496,42 @@ function drawVehicles() {
     ctx.rotate(angle);
 
     if (v.type === 'emergency') {
-      const pulse = 0.85 + 0.15 * Math.sin(now / 180);
-      ctx.scale(pulse, pulse);
-      ctx.shadowColor = '#ef4444';
-      ctx.shadowBlur  = 6;
-      ctx.fillStyle   = '#ef4444';
-      ctx.strokeStyle = '#fca5a5';
-      ctx.lineWidth   = 0.8;
-      ctx.fillRect(-5, -2.5, 10, 5);
-      ctx.strokeRect(-5, -2.5, 10, 5);
-      ctx.shadowBlur  = 0;
+      // Strobe: alternates every 250 ms  →  red phase / blue phase
+      const redPhase = Math.floor(now / 250) % 2 === 0;
+
+      // ── Outer glow bloom ──────────────────────────────────────
+      ctx.shadowColor = redPhase ? '#ff2222' : '#2244ff';
+      ctx.shadowBlur  = 28;
+
+      // ── Vehicle body (white, larger than a normal car) ────────
+      ctx.fillStyle = '#f0f4ff';
+      ctx.fillRect(-7, -3.5, 14, 7);
+
+      // ── Red horizontal stripe ─────────────────────────────────
+      ctx.shadowBlur = 0;
+      ctx.fillStyle  = '#dc2626';
+      ctx.fillRect(-7, -1.2, 14, 2.4);
+
+      // ── Siren light bar across the roof ───────────────────────
+      // Two domes: left = red, right = blue, they alternate on/off
+      const redBright  = redPhase ? '#ff2020' : '#6b0000';
+      const blueBright = redPhase ? '#0a1a6b' : '#2244ff';
+
+      ctx.shadowColor = '#ff2020';
+      ctx.shadowBlur  = redPhase ? 14 : 2;
+      ctx.fillStyle   = redBright;
+      ctx.beginPath();
+      ctx.arc(-3.5, -3.5, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.shadowColor = '#2244ff';
+      ctx.shadowBlur  = redPhase ? 2 : 14;
+      ctx.fillStyle   = blueBright;
+      ctx.beginPath();
+      ctx.arc(3.5, -3.5, 2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.shadowBlur = 0;
     } else if (v.speed === 0) {
       ctx.fillStyle = '#f97316';
       ctx.fillRect(-4, -2, 8, 4);

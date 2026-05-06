@@ -128,8 +128,10 @@ static int next_vehicle_id = 1;
 static int current_time = 0;
 static int total_waiting_sum = 0;
 
-static int server_fd       = -1;
-static int reset_requested = 0;
+static int   server_fd        = -1;
+static int   reset_requested  = 0;
+static float user_spawn_rate  = 2.0f;  /* vehicles per second, set via POST /spawn-rate */
+static float spawn_accumulator = 0.0f;
 
 static int route_cache[MAX_ROADS][MAX_ROADS][MAX_ROADS];
 static int route_cache_lengths[MAX_ROADS][MAX_ROADS];
@@ -381,25 +383,10 @@ void addVehicles() {
     for(int i=0; i<num_spawn_rules; i++) total_weight += spawn_rules[i].weight;
     if(total_weight == 0) return;
     
-    // Ramp spawn rate over time: light → medium → heavy → peak
-    int spawns, emergency_chance;
-    if (current_time <= 60) {
-        // Phase 1 (~6s): trickle — 30% chance of 1 vehicle
-        spawns          = (rand() % 100 < 30) ? 1 : 0;
-        emergency_chance = 0;
-    } else if (current_time <= 180) {
-        // Phase 2 (~18s): light flow — 1-2 vehicles
-        spawns          = 1 + rand() % 2;
-        emergency_chance = 2;
-    } else if (current_time <= 360) {
-        // Phase 3 (~36s): building — 2-3 vehicles
-        spawns          = 2 + rand() % 2;
-        emergency_chance = 4;
-    } else {
-        // Phase 4 (36s+): peak congestion — 3-5 vehicles
-        spawns          = 3 + rand() % 3;
-        emergency_chance = 7;
-    }
+    spawn_accumulator += user_spawn_rate / 10.0f;  /* 10 ticks per second */
+    int spawns = (int)spawn_accumulator;
+    spawn_accumulator -= (float)spawns;
+    int emergency_chance = (user_spawn_rate > 0.0f) ? (int)(user_spawn_rate * 0.7f) : 0;
     int add_emergency = (rand() % 100 < emergency_chance) ? 1 : 0;
     
     for(int a=0; a<spawns + add_emergency; a++) {
@@ -774,6 +761,7 @@ static void reset_simulation() {
     total_waiting_sum = 0;
     event_count       = 0;
     event_head        = 0;
+    spawn_accumulator = 0.0f;
     printf("[RESET] Simulation reset.\n");
 }
 
@@ -845,20 +833,32 @@ static void handle_http_requests() {
         char method[16] = {0}, path[256] = {0};
         sscanf(buf, "%15s %255s", method, path);
 
+        /* strip query string for route matching; keep pointer for param extraction */
+        char route[256];
+        strncpy(route, path, sizeof(route) - 1);
+        char* qs = strchr(route, '?');
+        char* query = qs ? (strchr(path, '?') + 1) : NULL;
+        if (qs) *qs = '\0';
+
         if (strcmp(method, "OPTIONS") == 0) {
             http_send(cfd, 200, "text/plain", "", 0);
 
-        } else if (strcmp(method, "POST") == 0 && strcmp(path, "/reset") == 0) {
+        } else if (strcmp(method, "POST") == 0 && strcmp(route, "/reset") == 0) {
             reset_requested = 1;
             const char* ok = "{\"ok\":true}";
             http_send(cfd, 200, "application/json", ok, (int)strlen(ok));
 
-        } else if (strcmp(method, "GET") == 0) {
-            char clean[256];
-            strncpy(clean, path, sizeof(clean) - 1);
-            char* qs = strchr(clean, '?'); if (qs) *qs = '\0';
+        } else if (strcmp(method, "POST") == 0 && strcmp(route, "/spawn-rate") == 0) {
+            float rate = user_spawn_rate;
+            if (query) sscanf(query, "rate=%f", &rate);
+            if (rate < 0.0f)  rate = 0.0f;
+            if (rate > 20.0f) rate = 20.0f;
+            user_spawn_rate = rate;
+            const char* ok = "{\"ok\":true}";
+            http_send(cfd, 200, "application/json", ok, (int)strlen(ok));
 
-            const char* fname = (strcmp(clean, "/") == 0) ? "index.html" : clean + 1;
+        } else if (strcmp(method, "GET") == 0) {
+            const char* fname = (strcmp(route, "/") == 0) ? "index.html" : route + 1;
             const char* ct    = mime_type(fname);
 
             char* content = readFile(fname);

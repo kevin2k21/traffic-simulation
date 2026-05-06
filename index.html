@@ -57,6 +57,16 @@
 
       <div class="ctrl-divider" aria-hidden="true"></div>
 
+      <div class="spawn-group" role="group" aria-label="Vehicle spawn rate">
+        <label class="ctrl-label" for="spawn-rate-input">SPAWN</label>
+        <input type="number" id="spawn-rate-input" class="ctrl-number"
+               min="0" max="20" step="1" value="2"
+               aria-label="Vehicles spawned per second">
+        <span class="ctrl-label">/sec</span>
+      </div>
+
+      <div class="ctrl-divider" aria-hidden="true"></div>
+
       <div class="scenario-group">
         <span class="ctrl-label">SCENARIO</span>
         <select id="scenario-select" class="ctrl-select" aria-label="Select scenario">
