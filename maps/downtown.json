@@ -1,0 +1,43 @@
+{
+  "name": "Downtown Grid",
+  "roads": [
+    { "id": 0, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": -1, "inter_out": 0, "path": [{"x": 50, "y": 150}, {"x": 250, "y": 150}] },
+    { "id": 1, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 0, "inter_out": 1, "path": [{"x": 250, "y": 150}, {"x": 550, "y": 150}] },
+    { "id": 2, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 1, "inter_out": 2, "path": [{"x": 550, "y": 150}, {"x": 850, "y": 150}] },
+    { "id": 3, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 2, "inter_out": -1, "path": [{"x": 850, "y": 150}, {"x": 1050, "y": 150}] },
+    
+    { "id": 4, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": -1, "inter_out": 3, "path": [{"x": 50, "y": 350}, {"x": 250, "y": 350}] },
+    { "id": 5, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 3, "inter_out": 4, "path": [{"x": 250, "y": 350}, {"x": 550, "y": 350}] },
+    { "id": 6, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 4, "inter_out": 5, "path": [{"x": 550, "y": 350}, {"x": 850, "y": 350}] },
+    { "id": 7, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 5, "inter_out": -1, "path": [{"x": 850, "y": 350}, {"x": 1050, "y": 350}] },
+
+    { "id": 8, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": -1, "inter_out": 0, "path": [{"x": 250, "y": 50}, {"x": 250, "y": 150}] },
+    { "id": 9, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 0, "inter_out": 3, "path": [{"x": 250, "y": 150}, {"x": 250, "y": 350}] },
+    { "id": 10, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 3, "inter_out": -1, "path": [{"x": 250, "y": 350}, {"x": 250, "y": 450}] },
+
+    { "id": 11, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": -1, "inter_out": 1, "path": [{"x": 550, "y": 50}, {"x": 550, "y": 150}] },
+    { "id": 12, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 1, "inter_out": 4, "path": [{"x": 550, "y": 150}, {"x": 550, "y": 350}] },
+    { "id": 13, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 4, "inter_out": -1, "path": [{"x": 550, "y": 350}, {"x": 550, "y": 450}] },
+
+    { "id": 14, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": -1, "inter_out": 2, "path": [{"x": 850, "y": 50}, {"x": 850, "y": 150}] },
+    { "id": 15, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 2, "inter_out": 5, "path": [{"x": 850, "y": 150}, {"x": 850, "y": 350}] },
+    { "id": 16, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 5, "inter_out": -1, "path": [{"x": 850, "y": 350}, {"x": 850, "y": 450}] }
+  ],
+  "intersections": [
+    { "id": 0, "incoming": [0, 8], "outgoing": [1, 9], "x": 250, "y": 150 },
+    { "id": 1, "incoming": [1, 11], "outgoing": [2, 12], "x": 550, "y": 150 },
+    { "id": 2, "incoming": [2, 14], "outgoing": [3, 15], "x": 850, "y": 150 },
+    { "id": 3, "incoming": [4, 9], "outgoing": [5, 10], "x": 250, "y": 350 },
+    { "id": 4, "incoming": [5, 12], "outgoing": [6, 13], "x": 550, "y": 350 },
+    { "id": 5, "incoming": [6, 15], "outgoing": [7, 16], "x": 850, "y": 350 }
+  ],
+  "spawnRules": [
+    { "source": 0, "dest": 3, "weight": 5, "zone": "main" },
+    { "source": 4, "dest": 7, "weight": 5, "zone": "main" },
+    { "source": 8, "dest": 10, "weight": 2, "zone": "residential" },
+    { "source": 11, "dest": 13, "weight": 2, "zone": "residential" },
+    { "source": 14, "dest": 16, "weight": 2, "zone": "residential" },
+    { "source": 0, "dest": 16, "weight": 3, "zone": "main" },
+    { "source": 8, "dest": 7, "weight": 3, "zone": "residential" }
+  ]
+}

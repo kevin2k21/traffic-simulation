@@ -1,0 +1,15 @@
+{
+  "name": "Highway Merge",
+  "roads": [
+    { "id": 0, "capacity": 25, "max_speed": 60, "congestion_threshold": 18, "length": 100, "inter_in": -1, "inter_out": 0, "path": [{"x": 50, "y": 225}, {"x": 350, "y": 225}] },
+    { "id": 1, "capacity": 15, "max_speed": 50, "congestion_threshold": 10, "length": 80, "inter_in": -1, "inter_out": 0, "path": [{"x": 50, "y": 350}, {"x": 350, "y": 225}] },
+    { "id": 2, "capacity": 30, "max_speed": 60, "congestion_threshold": 22, "length": 120, "inter_in": 0, "inter_out": -1, "path": [{"x": 350, "y": 225}, {"x": 800, "y": 225}] }
+  ],
+  "intersections": [
+    { "id": 0, "incoming": [0, 1], "outgoing": [2], "x": 350, "y": 225 }
+  ],
+  "spawnRules": [
+    { "source": 0, "dest": 2, "weight": 6, "zone": "highway" },
+    { "source": 1, "dest": 2, "weight": 4, "zone": "ramp" }
+  ]
+}

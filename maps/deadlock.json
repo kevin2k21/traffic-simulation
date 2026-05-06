@@ -1,0 +1,21 @@
+{
+  "name": "Deadlock Scenario",
+  "roads": [
+    { "id": 0, "capacity": 10, "max_speed": 40, "congestion_threshold": 7, "length": 50, "inter_in": -1, "inter_out": 0, "path": [{"x": 100, "y": 200}, {"x": 250, "y": 200}] },
+    { "id": 1, "capacity": 8, "max_speed": 30, "congestion_threshold": 5, "length": 40, "inter_in": 0, "inter_out": 1, "path": [{"x": 300, "y": 200}, {"x": 450, "y": 200}] },
+    { "id": 2, "capacity": 10, "max_speed": 40, "congestion_threshold": 7, "length": 50, "inter_in": 1, "inter_out": -1, "path": [{"x": 500, "y": 200}, {"x": 650, "y": 200}] },
+    { "id": 3, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": -1, "inter_out": 0, "path": [{"x": 275, "y": 50}, {"x": 275, "y": 150}] },
+    { "id": 4, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 0, "inter_out": -1, "path": [{"x": 275, "y": 250}, {"x": 275, "y": 400}] },
+    { "id": 5, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": -1, "inter_out": 1, "path": [{"x": 475, "y": 50}, {"x": 475, "y": 150}] },
+    { "id": 6, "capacity": 15, "max_speed": 40, "congestion_threshold": 10, "length": 70, "inter_in": 1, "inter_out": -1, "path": [{"x": 475, "y": 250}, {"x": 475, "y": 400}] }
+  ],
+  "intersections": [
+    { "id": 0, "incoming": [0, 3], "outgoing": [1, 4], "x": 275, "y": 200 },
+    { "id": 1, "incoming": [1, 5], "outgoing": [2, 6], "x": 475, "y": 200 }
+  ],
+  "spawnRules": [
+    { "source": 0, "dest": 2, "weight": 8, "zone": "main" },
+    { "source": 3, "dest": 4, "weight": 4, "zone": "cross" },
+    { "source": 5, "dest": 6, "weight": 4, "zone": "cross" }
+  ]
+}

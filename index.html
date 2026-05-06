@@ -1,52 +1,211 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SmartTraffic AI | Simulation Dashboard</title>
-    <link rel="stylesheet" href="styles.css">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dynamic Traffic Flow &amp; Congestion Simulation System</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-    <div class="app-container">
-        <header>
-            <h1>Traffic Simulation Engine</h1>
-            <div class="controls">
-                <button id="startBtn" class="btn primary">Start Simulation</button>
-                <button id="pauseBtn" class="btn secondary">Pause</button>
-                <button id="resetBtn" class="btn danger">Reset</button>
-            </div>
-        </header>
 
-        <main>
-            <div class="canvas-container">
-                <canvas id="trafficCanvas"></canvas>
-            </div>
-
-            <aside class="dashboard">
-                <h2>Live Metrics</h2>
-                <div class="metric-card">
-                    <span class="label">Total Vehicles</span>
-                    <span id="totalVehicles" class="value">0</span>
-                </div>
-                <div class="metric-card">
-                    <span class="label">Congestion Level</span>
-                    <div class="progress-bar">
-                        <div id="congestionFill" class="fill"></div>
-                    </div>
-                    <span id="congestionValue" class="value">0%</span>
-                </div>
-                <div class="metric-card">
-                    <span class="label">Avg Queue Length</span>
-                    <span id="queueLength" class="value">0</span>
-                </div>
-                <div class="legend">
-                    <div class="item"><span class="dot car"></span> Normal Vehicle</div>
-                    <div class="item"><span class="dot emergency"></span> Emergency Vehicle</div>
-                    <div class="item"><span class="dot signal"></span> Traffic Signal</div>
-                </div>
-            </aside>
-        </main>
+  <!-- TOP NAVIGATION BAR -->
+  <header id="nav" role="banner">
+    <div id="nav-brand">
+      <svg id="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="2" y="9" width="20" height="6" rx="1" fill="currentColor" opacity="0.3"/>
+        <rect x="2" y="5" width="20" height="2" rx="1" fill="currentColor"/>
+        <rect x="2" y="17" width="20" height="2" rx="1" fill="currentColor"/>
+        <circle cx="7" cy="12" r="1.5" fill="var(--cong-smooth)"/>
+        <circle cx="12" cy="12" r="1.5" fill="var(--accent-amber)"/>
+        <circle cx="17" cy="12" r="1.5" fill="var(--cong-severe)"/>
+      </svg>
+      <div id="nav-title-group">
+        <h1 id="nav-title">Dynamic Traffic Flow &amp; Congestion Simulation System</h1>
+        <span id="nav-scenario-name">Downtown Grid</span>
+      </div>
     </div>
-    <script src="script.js"></script>
+
+    <div id="nav-center">
+      <div id="sim-clock" aria-live="polite" aria-label="Simulation time">
+        <span class="clock-label">SIM TIME</span>
+        <span id="sim-time" class="clock-value">T+0</span>
+      </div>
+      <div id="status-badge" data-status="idle" aria-live="polite" aria-label="Simulation status">
+        <span id="status-dot" aria-hidden="true"></span>
+        <span id="status-text">IDLE</span>
+      </div>
+    </div>
+
+    <nav id="nav-controls" aria-label="Simulation controls">
+      <div class="ctrl-group">
+        <button id="btn-start" class="ctrl-btn ctrl-btn--primary" aria-label="Start simulation">Start</button>
+        <button id="btn-pause" class="ctrl-btn ctrl-btn--secondary" disabled aria-label="Pause simulation">Pause</button>
+        <button id="btn-reset" class="ctrl-btn ctrl-btn--ghost" aria-label="Reset simulation">Reset</button>
+      </div>
+
+      <div class="ctrl-divider" aria-hidden="true"></div>
+
+      <div class="speed-group" role="group" aria-label="Simulation speed">
+        <span class="ctrl-label">SPEED</span>
+        <button class="speed-btn active" data-speed="1" aria-pressed="true">1×</button>
+        <button class="speed-btn" data-speed="2" aria-pressed="false">2×</button>
+        <button class="speed-btn" data-speed="5" aria-pressed="false">5×</button>
+      </div>
+
+      <div class="ctrl-divider" aria-hidden="true"></div>
+
+      <div class="scenario-group">
+        <span class="ctrl-label">SCENARIO</span>
+        <select id="scenario-select" class="ctrl-select" aria-label="Select scenario">
+          <option value="downtown">Downtown Grid</option>
+          <option value="spillback">Spillback Demo</option>
+          <option value="highway">Highway Merge</option>
+          <option value="emergency">Emergency Corridor</option>
+          <option value="rush">Rush Hour</option>
+        </select>
+      </div>
+    </nav>
+  </header>
+
+  <!-- MAIN WORKSPACE -->
+  <main id="workspace">
+
+    <!-- SIMULATION CANVAS AREA (75%) -->
+    <section id="sim-panel" aria-label="Traffic simulation visualization">
+      <div id="canvas-container">
+        <canvas id="sim-canvas" aria-label="2D traffic simulation map"></canvas>
+        <div id="canvas-overlay-idle" aria-live="polite">
+          <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
+            <circle cx="24" cy="24" r="22" stroke="currentColor" stroke-width="2" opacity="0.3"/>
+            <path d="M20 16l12 8-12 8V16z" fill="currentColor" opacity="0.6"/>
+          </svg>
+          <p>Press <strong>Start</strong> to begin simulation</p>
+          <p class="overlay-sub">Backend must be running: <code>./sim</code></p>
+        </div>
+      </div>
+      <div id="sim-statusbar">
+        <span id="sim-map-label">ROAD NETWORK — DOWNTOWN GRID</span>
+        <div id="sim-vehicle-bar">
+          <span id="vehicle-count-live">0 vehicles active</span>
+          <span class="statusbar-sep" aria-hidden="true">·</span>
+          <span id="emergency-live" class="emergency-indicator" aria-live="polite">No emergencies</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT ANALYTICS PANEL (25%) -->
+    <aside id="analytics" aria-label="Analytics and monitoring panel">
+
+      <!-- METRIC CARDS -->
+      <section class="analytics-section" aria-labelledby="metrics-heading">
+        <h2 id="metrics-heading" class="section-heading">System Metrics</h2>
+        <div id="metrics-grid">
+          <div class="metric-card" id="card-vehicles">
+            <div class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="6" width="10" height="5" rx="1"/><rect x="11" y="8" width="4" height="3" rx="0.5"/><circle cx="4" cy="11.5" r="1.5"/><circle cx="10" cy="11.5" r="1.5"/></svg>
+            </div>
+            <div class="metric-value" id="val-vehicles">0</div>
+            <div class="metric-label">Active Vehicles</div>
+          </div>
+          <div class="metric-card" id="card-completed">
+            <div class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="currentColor"><path d="M13 3L6 10 3 7l-1.5 1.5 4.5 4.5 8.5-8.5L13 3z"/></svg>
+            </div>
+            <div class="metric-value" id="val-completed">0</div>
+            <div class="metric-label">Completed Trips</div>
+          </div>
+          <div class="metric-card" id="card-wait">
+            <div class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8 5v4l2.5 2.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round"/></svg>
+            </div>
+            <div class="metric-value" id="val-wait">0.0s</div>
+            <div class="metric-label">Avg Wait Time</div>
+          </div>
+          <div class="metric-card" id="card-congestion">
+            <div class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="10" width="2" height="5" rx="0.5"/><rect x="5" y="6" width="2" height="9" rx="0.5"/><rect x="9" y="3" width="2" height="12" rx="0.5"/><rect x="13" y="1" width="2" height="14" rx="0.5"/></svg>
+            </div>
+            <div class="metric-value" id="val-congestion">0%</div>
+            <div class="metric-label">Avg Congestion</div>
+            <div class="metric-bar-track" aria-hidden="true"><div id="congestion-bar" class="metric-bar-fill"></div></div>
+          </div>
+          <div class="metric-card" id="card-queue">
+            <div class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="currentColor"><rect x="1" y="5" width="3" height="3" rx="0.5"/><rect x="6" y="5" width="3" height="3" rx="0.5"/><rect x="11" y="5" width="3" height="3" rx="0.5"/><rect x="1" y="9" width="3" height="3" rx="0.5"/><rect x="6" y="9" width="3" height="3" rx="0.5"/></svg>
+            </div>
+            <div class="metric-value" id="val-queue">0</div>
+            <div class="metric-label">Max Queue Length</div>
+          </div>
+          <div class="metric-card metric-card--alert" id="card-emergency">
+            <div class="metric-icon" aria-hidden="true">
+              <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 1L1 14h14L8 1zm0 3l5 9H3l5-9zm-.75 3v3h1.5V7h-1.5zm0 4v1.5h1.5V11h-1.5z"/></svg>
+            </div>
+            <div class="metric-value" id="val-emergency">0</div>
+            <div class="metric-label">Emergencies Handled</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CONGESTION LEGEND -->
+      <section class="analytics-section" aria-labelledby="legend-heading">
+        <h2 id="legend-heading" class="section-heading">Congestion Legend</h2>
+        <div id="congestion-legend">
+          <div class="legend-item"><span class="legend-swatch" style="background:var(--cong-smooth)"></span><span class="legend-text">Smooth</span><span class="legend-range">&lt; 20%</span></div>
+          <div class="legend-item"><span class="legend-swatch" style="background:var(--cong-moderate)"></span><span class="legend-text">Moderate</span><span class="legend-range">20–50%</span></div>
+          <div class="legend-item"><span class="legend-swatch" style="background:var(--cong-heavy)"></span><span class="legend-text">Heavy</span><span class="legend-range">50–80%</span></div>
+          <div class="legend-item"><span class="legend-swatch" style="background:var(--cong-severe)"></span><span class="legend-text">Severe</span><span class="legend-range">80–95%</span></div>
+          <div class="legend-item"><span class="legend-swatch" style="background:var(--cong-gridlock)"></span><span class="legend-text">Gridlock</span><span class="legend-range">&gt; 95%</span></div>
+        </div>
+      </section>
+
+      <!-- SIGNAL STATUS MONITOR -->
+      <section class="analytics-section" aria-labelledby="signals-heading">
+        <h2 id="signals-heading" class="section-heading">Signal Status</h2>
+        <div id="signal-monitor" aria-live="polite">
+          <!-- Populated by JS for intersections I0–I5 -->
+        </div>
+      </section>
+
+      <!-- ACTIVE ALERTS -->
+      <section class="analytics-section" aria-labelledby="alerts-heading">
+        <h2 id="alerts-heading" class="section-heading">
+          Active Alerts
+          <span id="alert-count-badge" class="count-badge" aria-label="alert count">0</span>
+        </h2>
+        <div id="alerts-list" aria-live="polite" aria-atomic="false">
+          <div class="empty-state">No active alerts</div>
+        </div>
+      </section>
+
+      <!-- EVENT FEED -->
+      <section class="analytics-section analytics-section--grow" aria-labelledby="feed-heading">
+        <h2 id="feed-heading" class="section-heading">Live Events</h2>
+        <div id="events-list" aria-live="polite" aria-atomic="false">
+          <div class="empty-state">Awaiting simulation data…</div>
+        </div>
+      </section>
+
+    </aside>
+  </main>
+
+  <!-- BOTTOM TIMELINE BAR -->
+  <footer id="timeline" aria-label="Event timeline">
+    <div id="timeline-header">
+      <span id="timeline-label">EVENT TIMELINE</span>
+      <span id="timeline-time-display" class="mono">T+0</span>
+    </div>
+    <div id="timeline-track" aria-hidden="true">
+      <div id="timeline-progress"></div>
+      <div id="timeline-markers"></div>
+    </div>
+    <div id="timeline-recent" aria-live="polite" aria-label="Recent events">
+      <div class="empty-state">No events recorded</div>
+    </div>
+  </footer>
+
+  <script src="script.js"></script>
 </body>
 </html>

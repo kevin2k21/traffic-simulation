@@ -1,825 +1,747 @@
-/*
- * Dynamic Traffic Flow and Congestion Simulation System
- *
- * Features:
- *   Discrete time-step simulation
- *   FIFO vehicle queues per road
- *   Traffic signal rotation with emergency override
- *   Safe distance enforcement and spillback detection
- *   Emergency vehicle priority handling
- *   Per road congestion tracking
- *   JSON output at every time step to data.json
- *   Final console report with full metrics
- */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <math.h>
+#include <unistd.h>
+#include "cJSON.h"
 
- #include <stdio.h>
- #include <stdlib.h>
- #include <string.h>
- #include <time.h>
- #include <math.h>
- 
- /* ============================================================
-  *  CONSTANTS
-  */
- #define MAX_ROADS           8
- #define MAX_INTERSECTIONS   4
- #define MAX_VEHICLES        500
- #define QUEUE_CAPACITY      100
- #define SAFE_DISTANCE       10      /* minimum position gap between vehicles */
- #define SIM_DURATION        60      /* total time steps                      */
- #define JSON_FILE           "data.json"
- 
- /* Vehicle types */
- typedef enum { NORMAL = 0, EMERGENCY = 1 } VehicleType;
- 
- /* Signal states */
- typedef enum { RED = 0, GREEN = 1, YELLOW = 2 } SignalState;
- 
- /* ============================================================
-  *  DATA STRUCTURES
-  */
- 
- /* ---------- Vehicle ---------- */
- typedef struct {
-     int          id;
-     int          entry_time;       /* time step when vehicle entered system  */
-     int          source_road;
-     int          destination_road;
-     int          max_speed;        /* units per time step                    */
-     int          current_speed;
-     VehicleType  type;
-     int          waiting_time;     /* steps spent waiting (speed == 0)       */
-     int          position;         /* 0 = entry, road->length = exit         */
-     int          current_road;     /* road the vehicle is currently on       */
-     int          active;           /* 1 = in simulation, 0 = completed/free  */
-     int          exit_time;        /* time step when vehicle left the road   */
- } Vehicle;
- 
- /* ---------- FIFO Queue of vehicle IDs ---------- */
- typedef struct {
-     int data[QUEUE_CAPACITY];
-     int head;
-     int tail;
-     int count;
- } Queue;
- 
- /* ---------- Road ---------- */
- typedef struct {
-     int   id;
-     int   capacity;            /* max vehicles allowed on road              */
-     int   max_speed;           /* speed limit                               */
-     int   congestion_threshold;/* vehicle count at which congestion begins  */
-     int   length;              /* road length in position units             */
-     int   current_vehicle_count;
-     int   connected_intersection_in;  /* intersection at entry (-1 if none) */
-     int   connected_intersection_out; /* intersection at exit  (-1 if none) */
- 
-     /* per-road metrics */
-     int   max_queue_observed;
-     float congestion_level;    /* 0.0 to 1.0                                */
-     int   total_passed;        /* vehicles that fully traversed this road   */
- 
-     Queue vehicle_queue;       /* ordered list of vehicle IDs on this road  */
- } Road;
- 
- /* ---------- Intersection ---------- */
- typedef struct {
-     int   id;
-     int   incoming_roads[MAX_ROADS];
-     int   num_incoming;
-     int   outgoing_roads[MAX_ROADS];
-     int   num_outgoing;
-     int   signal_cycle_duration;   /* steps per green phase                */
-     int   current_signal_index;    /* which incoming road is green now     */
-     int   timer;                   /* counts up to cycle_duration          */
-     int   emergency_override;      /* >0 = override active for N steps     */
-     int   emergency_road;          /* which road gets green during override*/
- } Intersection;
- 
- /* ---------- Global Metrics ---------- */
- typedef struct {
-     int   total_vehicles_completed;
-     float avg_waiting_time;
-     int   max_queue_length;
-     float congestion_per_road[MAX_ROADS];
-     int   emergency_vehicles_handled;
-     float avg_emergency_response_time;
-     int   total_emergency_response_sum;
- } Metrics;
- 
- /* ============================================================
-  *  GLOBALS
-  */
- static Road          roads[MAX_ROADS];
- static Intersection  intersections[MAX_INTERSECTIONS];
- static Vehicle       vehicles[MAX_VEHICLES];
- static Metrics       metrics;
- static int           num_roads        = MAX_ROADS;
- static int           num_intersections= MAX_INTERSECTIONS;
- static int           next_vehicle_id  = 1;
- static int           current_time     = 0;
- static int           total_waiting_sum= 0;
- 
- /* ============================================================
-  *  QUEUE HELPERS
-  */
- static void queue_init(Queue *q) {
-     q->head  = 0;
-     q->tail  = 0;
-     q->count = 0;
-     memset(q->data, -1, sizeof(q->data));
- }
- 
- static int queue_push(Queue *q, int vid) {
-     if (q->count >= QUEUE_CAPACITY) return 0; /* full */
-     q->data[q->tail] = vid;
-     q->tail = (q->tail + 1) % QUEUE_CAPACITY;
-     q->count++;
-     return 1;
- }
- 
- static int queue_pop(Queue *q) {
-     if (q->count == 0) return -1;
-     int vid = q->data[q->head];
-     q->head = (q->head + 1) % QUEUE_CAPACITY;
-     q->count--;
-     return vid;
- }
- 
- static int queue_peek(const Queue *q) {
-     if (q->count == 0) return -1;
-     return q->data[q->head];
- }
- 
- /* Remove a specific vehicle ID from the queue (for emergency re-ordering) */
- static void queue_remove(Queue *q, int vid) {
-     Queue tmp;
-     queue_init(&tmp);
-     for (int i = 0; i < q->count; i++) {
-         int v = q->data[(q->head + i) % QUEUE_CAPACITY];
-         if (v != vid) queue_push(&tmp, v);
-     }
-     *q = tmp;
- }
- 
- /* Insert a vehicle at the FRONT of the queue */
- static void queue_push_front(Queue *q, int vid) {
-     if (q->count >= QUEUE_CAPACITY) return;
-     q->head = (q->head - 1 + QUEUE_CAPACITY) % QUEUE_CAPACITY;
-     q->data[q->head] = vid;
-     q->count++;
- }
- 
- /* ============================================================
-  *  INIT
-  */
- void initializeSimulation(void) {
-     srand(42); /* deterministic seed for reproducibility */
- 
-     /* ------ Roads ------ */
-     /*
-      * Linear pipeline layout (8 roads, 4 intersections):
-      *
-      *  [R0]-->[I0]-->[R1]-->[I1]-->[R2]-->[I2]-->[R3]  (main corridor)
-      *               |               |
-      *              [R4]            [R5]
-      *               |               |
-      *  [R6]-->[I3]--+               +-->[R7] (side branches terminate)
-      *
-      * Entry roads  : R0, R6
-      * Exit  roads  : R3, R7 (no outgoing intersection)
-      * Vehicles travel: R0 -> I0 -> R1 -> I1 -> R2 -> I2 -> R3 (destination)
-      *              or: R0 -> I0 -> R4 -> I3 -> R1 -> I1 -> ...
-      *              or: R6 -> I3 -> R1 -> I1 -> R2 -> I2 -> R3
-      *              or: R6 -> I3 -> R4 (short route)
-      */
-     int caps[]      = {20, 18, 16, 14,  10, 12, 20, 12};
-     int speeds[]    = {60, 55, 50, 45,  40, 40, 60, 40};
-     int thresholds[]= {12, 11, 10,  9,   7,  8, 12,  8};
-     int lengths[]   = { 80, 70, 70, 60,  50, 50, 80, 50};
-     /* connected_intersection_in: which intersection feeds INTO this road */
-     int inter_in[]  = {-1,  0,  1,  2,   0,  1,  -1,  2};
-     /* connected_intersection_out: which intersection this road feeds INTO */
-     int inter_out[] = { 0,  1,  2, -1,   3,  -1,  3, -1};
- 
-     for (int i = 0; i < num_roads; i++) {
-         roads[i].id                      = i;
-         roads[i].capacity                = caps[i];
-         roads[i].max_speed               = speeds[i];
-         roads[i].congestion_threshold    = thresholds[i];
-         roads[i].length                  = lengths[i];
-         roads[i].current_vehicle_count   = 0;
-         roads[i].connected_intersection_in  = inter_in[i];
-         roads[i].connected_intersection_out = inter_out[i];
-         roads[i].max_queue_observed      = 0;
-         roads[i].congestion_level        = 0.0f;
-         roads[i].total_passed            = 0;
-         queue_init(&roads[i].vehicle_queue);
-     }
- 
-     /* ------ Intersections ------ */
-     /* I0: R0 arrives -> outgoing R1 and R4 */
-     intersections[0].id = 0;
-     intersections[0].incoming_roads[0] = 0;
-     intersections[0].num_incoming = 1;
-     intersections[0].outgoing_roads[0] = 1;
-     intersections[0].outgoing_roads[1] = 4;
-     intersections[0].num_outgoing = 2;
-     intersections[0].signal_cycle_duration = 5;
-     intersections[0].current_signal_index  = 0;
-     intersections[0].timer                 = 0;
-     intersections[0].emergency_override    = 0;
-     intersections[0].emergency_road        = -1;
- 
-     /* I1: R1 and R5 arrive -> outgoing R2 and R5-exit */
-     intersections[1].id = 1;
-     intersections[1].incoming_roads[0] = 1;
-     intersections[1].incoming_roads[1] = 4; /* R4 also merges here via I3 */
-     intersections[1].num_incoming = 2;
-     intersections[1].outgoing_roads[0] = 2;
-     intersections[1].outgoing_roads[1] = 5;
-     intersections[1].num_outgoing = 2;
-     intersections[1].signal_cycle_duration = 6;
-     intersections[1].current_signal_index  = 0;
-     intersections[1].timer                 = 0;
-     intersections[1].emergency_override    = 0;
-     intersections[1].emergency_road        = -1;
- 
-     /* I2: R2 arrives -> outgoing R3 and R7 */
-     intersections[2].id = 2;
-     intersections[2].incoming_roads[0] = 2;
-     intersections[2].num_incoming = 1;
-     intersections[2].outgoing_roads[0] = 3;
-     intersections[2].outgoing_roads[1] = 7;
-     intersections[2].num_outgoing = 2;
-     intersections[2].signal_cycle_duration = 4;
-     intersections[2].current_signal_index  = 0;
-     intersections[2].timer                 = 0;
-     intersections[2].emergency_override    = 0;
-     intersections[2].emergency_road        = -1;
- 
-     /* I3: R6 and R4 arrive -> outgoing R1 */
-     intersections[3].id = 3;
-     intersections[3].incoming_roads[0] = 6;
-     intersections[3].incoming_roads[1] = 4;
-     intersections[3].num_incoming = 2;
-     intersections[3].outgoing_roads[0] = 1;
-     intersections[3].num_outgoing = 1;
-     intersections[3].signal_cycle_duration = 5;
-     intersections[3].current_signal_index  = 0;
-     intersections[3].timer                 = 0;
-     intersections[3].emergency_override    = 0;
-     intersections[3].emergency_road        = -1;
- 
-     /* ------ Vehicles array ------ */
-     memset(vehicles, 0, sizeof(vehicles));
- 
-     /* ------ Metrics ------ */
-     memset(&metrics, 0, sizeof(metrics));
- 
-     printf("[INIT] Simulation initialised: %d roads, %d intersections, "
-            "duration=%d steps\n", num_roads, num_intersections, SIM_DURATION);
- }
- 
- /* ============================================================
-  *  SIGNAL LOGIC
-  */
- void updateSignals(void) {
-     for (int i = 0; i < num_intersections; i++) {
-         Intersection *inter = &intersections[i];
- 
-         /* Handle emergency override countdown */
-         if (inter->emergency_override > 0) {
-             inter->emergency_override--;
-             printf("[SIGNAL] Intersection %d: EMERGENCY override active "
-                    "(%d steps left), road %d GREEN\n",
-                    i, inter->emergency_override, inter->emergency_road);
-             continue;
-         }
- 
-         inter->timer++;
-         if (inter->timer >= inter->signal_cycle_duration) {
-             inter->timer = 0;
-             inter->current_signal_index =
-                 (inter->current_signal_index + 1) % inter->num_incoming;
-             printf("[SIGNAL] Intersection %d: rotated to road %d GREEN\n",
-                    i, inter->incoming_roads[inter->current_signal_index]);
-         }
-     }
- }
- 
- /* Helper: is road `rid` currently green at its exit intersection? */
- static int road_has_green(int rid) {
-     int iid = roads[rid].connected_intersection_out;
-     if (iid < 0 || iid >= num_intersections) return 1; /* no intersection = always go */
- 
-     Intersection *inter = &intersections[iid];
- 
-     /* Emergency override */
-     if (inter->emergency_override > 0) {
-         return (inter->emergency_road == rid);
-     }
- 
-     /* Normal: green if current index points to this road */
-     return (inter->incoming_roads[inter->current_signal_index] == rid);
- }
- 
- /* ============================================================
-  *  ADD VEHICLES
-  */
- void addVehicles(void) {
-     /* Deterministic arrival schedule: ~2-4 vehicles per step */
-     int arrivals = 2 + (current_time % 3); /* 2 or 3 or 4 */
- 
-     /* Occasionally (every 10 steps) add an emergency vehicle */
-     int add_emergency = (current_time > 0 && current_time % 10 == 0);
- 
-     for (int a = 0; a < arrivals + add_emergency; a++) {
-         if (next_vehicle_id >= MAX_VEHICLES) break;
- 
-         /* Pick a source road that has an entry (no incoming intersection) */
-         int src_candidates[] = {0, 0, 6};   /* R0 (main), R0, R6 (side) */
-         int src = src_candidates[a % 3];
-         if (roads[src].current_vehicle_count >= roads[src].capacity) continue;
- 
-         /* Destination: exit roads (no outgoing intersection) */
-         int dst_candidates[] = {3, 7, 3};   /* R3 (main exit), R7 (branch exit) */
-         int dst = dst_candidates[a % 3];
- 
-         Vehicle *v = &vehicles[next_vehicle_id - 1];
-         v->id              = next_vehicle_id++;
-         v->entry_time      = current_time;
-         v->source_road     = src;
-         v->destination_road= dst;
-         v->max_speed       = roads[src].max_speed;
-         v->current_speed   = v->max_speed;
-         v->waiting_time    = 0;
-         v->position        = 0;
-         v->current_road    = src;
-         v->active          = 1;
-         v->exit_time       = -1;
-         v->type            = (a == arrivals) ? EMERGENCY : NORMAL;
- 
-         queue_push(&roads[src].vehicle_queue, v->id);
-         roads[src].current_vehicle_count++;
- 
-         printf("[ADD] Vehicle %d (%s) added to road %d -> dest road %d\n",
-                v->id,
-                v->type == EMERGENCY ? "EMERGENCY" : "normal",
-                src, dst);
-     }
- }
- 
- /* ============================================================
-  *  MOVE VEHICLES
-  */
- void moveVehicles(void) {
-     for (int rid = 0; rid < num_roads; rid++) {
-         Road  *road = &roads[rid];
-         Queue *q    = &road->vehicle_queue;
- 
-         if (q->count == 0) continue;
- 
-         /* Only the front vehicle can potentially exit the road */
-         int has_green = road_has_green(rid);
- 
-         /* Iterate through all vehicles on the road in order */
-         for (int qi = 0; qi < q->count; qi++) {
-             int vid = q->data[(q->head + qi) % QUEUE_CAPACITY];
-             if (vid < 1 || vid > MAX_VEHICLES) continue;
-             Vehicle *v = &vehicles[vid - 1];
-             if (!v->active) continue;
- 
-             /* Determine effective speed */
-             int spd = v->current_speed;
- 
-             /* Front vehicle: check signal */
-             if (qi == 0 && !has_green) {
-                 spd = 0; /* red light - stop */
-             }
- 
-             /* Non-front vehicles: can only move up to position of vehicle ahead */
-             if (qi > 0) {
-                 int front_vid = q->data[(q->head + qi - 1) % QUEUE_CAPACITY];
-                 Vehicle *front = &vehicles[front_vid - 1];
-                 int gap = front->position - v->position;
-                 if (gap <= SAFE_DISTANCE) spd = 0; /* too close */
-                 else if (spd > gap - SAFE_DISTANCE) spd = gap - SAFE_DISTANCE;
-             }
- 
-             if (spd == 0) {
-                 v->waiting_time++;
-                 v->current_speed = 0;
-                 continue;
-             }
- 
-             v->position     += spd;
-             v->current_speed = spd;
- 
-             /* Check if vehicle has reached road end */
-             if (v->position >= road->length) {
-                 /* Has it reached its final destination? */
-                 if (rid == v->destination_road) {
-                     v->active    = 0;
-                     v->exit_time = current_time;
-                     queue_remove(q, vid);
-                     road->current_vehicle_count--;
-                     road->total_passed++;
-                     metrics.total_vehicles_completed++;
-                     total_waiting_sum += v->waiting_time;
- 
-                     printf("[MOVE] Vehicle %d COMPLETED trip on road %d "
-                            "(wait=%d)\n", vid, rid, v->waiting_time);
-                 } else {
-                     /* Move to next road (first outgoing from exit intersection) */
-                     int iid = road->connected_intersection_out;
-                     if (iid >= 0 && iid < num_intersections) {
-                         Intersection *inter = &intersections[iid];
-                         if (inter->num_outgoing > 0) {
-                             int next_rid = inter->outgoing_roads[0];
-                             /* Pick outgoing road closest to destination:
-                              * prefer destination itself, else pick road
-                              * with higher id as a simple heuristic       */
-                             for (int oi = 0; oi < inter->num_outgoing; oi++) {
-                                 int or2 = inter->outgoing_roads[oi];
-                                 if (or2 == v->destination_road) {
-                                     next_rid = or2; break;
-                                 }
-                                 /* Prefer roads leading toward destination
-                                  * (higher road id = further downstream)  */
-                                 if (or2 > next_rid &&
-                                     or2 != v->current_road)
-                                     next_rid = or2;
-                             }
-                             if (roads[next_rid].current_vehicle_count
-                                 < roads[next_rid].capacity) {
-                                 queue_remove(q, vid);
-                                 road->current_vehicle_count--;
-                                 v->position = 0;
-                                 v->current_speed = roads[next_rid].max_speed;
-                                 v->current_road  = next_rid;
-                                 queue_push(&roads[next_rid].vehicle_queue, vid);
-                                 roads[next_rid].current_vehicle_count++;
-                                 printf("[MOVE] Vehicle %d transferred: "
-                                        "road %d -> road %d\n",
-                                        vid, rid, next_rid);
-                             }
-                             /* else: spillback handled in detectSpillback */
-                         }
-                     } else {
-                         /* No intersection - road ends here, vehicle done */
-                         v->active    = 0;
-                         v->exit_time = current_time;
-                         queue_remove(q, vid);
-                         road->current_vehicle_count--;
-                         road->total_passed++;
-                         metrics.total_vehicles_completed++;
-                         total_waiting_sum += v->waiting_time;
-                         printf("[MOVE] Vehicle %d exited network from road %d\n",
-                                vid, rid);
-                     }
-                 }
-                 qi--; /* re-check same index after removal */
-             }
-         }
-     }
- }
- 
- /* ============================================================
-  *  ENFORCE SAFE DISTANCE
-  */
- void enforceSafeDistance(void) {
-     for (int rid = 0; rid < num_roads; rid++) {
-         Queue *q = &roads[rid].vehicle_queue;
-         if (q->count < 2) continue;
- 
-         for (int qi = 1; qi < q->count; qi++) {
-             int vid       = q->data[(q->head + qi)     % QUEUE_CAPACITY];
-             int front_vid = q->data[(q->head + qi - 1) % QUEUE_CAPACITY];
- 
-             Vehicle *v     = &vehicles[vid - 1];
-             Vehicle *front = &vehicles[front_vid - 1];
- 
-             if (!v->active || !front->active) continue;
- 
-             int gap = front->position - v->position;
-             if (gap < SAFE_DISTANCE && gap >= 0) {
-                 /* Push vehicle back to maintain safe distance */
-                 int new_pos = front->position - SAFE_DISTANCE;
-                 if (new_pos < 0) new_pos = 0;
-                 /* Only adjust if vehicle is ahead of the clamped position */
-                 if (v->position > new_pos) {
-                     printf("[SAFE] Vehicle %d position adjusted %d->%d "
-                            "(behind vehicle %d)\n",
-                            vid, v->position, new_pos, front_vid);
-                     v->position = new_pos;
-                 }
-                 v->current_speed = 0;
-                 v->waiting_time++;
-             } else if (gap < 0) {
-                 /* Overlap - hard clamp */
-                 v->position = (front->position - SAFE_DISTANCE > 0)
-                               ? front->position - SAFE_DISTANCE : 0;
-                 v->current_speed = 0;
-                 v->waiting_time++;
-             }
-         }
-     }
- }
- 
- /* ============================================================
-  *  HANDLE EMERGENCY
-  */
- void handleEmergency(void) {
-     for (int rid = 0; rid < num_roads; rid++) {
-         Queue *q = &roads[rid].vehicle_queue;
-         if (q->count == 0) continue;
- 
-         /* Scan for emergency vehicles not at the front */
-         for (int qi = 1; qi < q->count; qi++) {
-             int vid = q->data[(q->head + qi) % QUEUE_CAPACITY];
-             Vehicle *v = &vehicles[vid - 1];
-             if (!v->active || v->type != EMERGENCY) continue;
- 
-             printf("[EMERG] Vehicle %d (EMERGENCY) promoted to front of "
-                    "road %d queue\n", vid, rid);
- 
-             /* Promote to front */
-             queue_remove(q, vid);
-             queue_push_front(q, vid);
- 
-             /* Override signal at exit intersection */
-             int iid = roads[rid].connected_intersection_out;
-             if (iid >= 0 && iid < num_intersections) {
-                 intersections[iid].emergency_override = 3; /* 3 steps */
-                 intersections[iid].emergency_road     = rid;
-                 printf("[EMERG] Signal override at intersection %d "
-                        "for road %d (3 steps)\n", iid, rid);
-             }
- 
-             /* Track response time */
-             int response = current_time - v->entry_time;
-             metrics.total_emergency_response_sum += response;
-             metrics.emergency_vehicles_handled++;
-             break; /* one emergency per road per step */
-         }
-     }
- }
- 
- /* ============================================================
-  *  DETECT SPILLBACK
-  */
- void detectSpillback(void) {
-     for (int rid = 0; rid < num_roads; rid++) {
-         Road *road = &roads[rid];
-         if (road->current_vehicle_count >= road->capacity) {
-             printf("[SPILL] Road %d is FULL (%d/%d) - spillback blocking "
-                    "upstream transfers\n",
-                    rid, road->current_vehicle_count, road->capacity);
- 
-             /* Notify the road feeding into this road to stop front vehicle */
-             int iid = road->connected_intersection_in;
-             if (iid >= 0 && iid < num_intersections) {
-                 Intersection *inter = &intersections[iid];
-                 /* Force red on all incoming roads to this full road */
-                 for (int ii = 0; ii < inter->num_incoming; ii++) {
-                     int upstream_rid = inter->incoming_roads[ii];
-                     Queue *uq = &roads[upstream_rid].vehicle_queue;
-                     if (uq->count > 0) {
-                         int front_vid = queue_peek(uq);
-                         Vehicle *fv = &vehicles[front_vid - 1];
-                         if (fv->active) {
-                             fv->current_speed = 0;
-                             fv->waiting_time++;
-                         }
-                     }
-                 }
-             }
-         }
-     }
- }
- 
- /* ============================================================
-  *  UPDATE CONGESTION
-  */
- void updateCongestion(void) {
-     for (int rid = 0; rid < num_roads; rid++) {
-         Road *road = &roads[rid];
-         int   count = road->current_vehicle_count;
- 
-         /* Update congestion level (0.0 - 1.0) */
-         road->congestion_level = (float)count / (float)road->capacity;
-         metrics.congestion_per_road[rid] = road->congestion_level;
- 
-         /* If congested: reduce speed of all vehicles on road */
-         if (count > road->congestion_threshold) {
-             float factor = 1.0f - (road->congestion_level * 0.5f);
-             Queue *q = &road->vehicle_queue;
-             for (int qi = 0; qi < q->count; qi++) {
-                 int vid = q->data[(q->head + qi) % QUEUE_CAPACITY];
-                 Vehicle *v = &vehicles[vid - 1];
-                 if (!v->active) continue;
-                 int new_spd = (int)(road->max_speed * factor);
-                 if (new_spd < 1) new_spd = 1;
-                 if (v->current_speed > new_spd) v->current_speed = new_spd;
-                 v->waiting_time++; /* congestion adds effective wait */
-             }
-             printf("[CONG] Road %d CONGESTED: %d/%d vehicles, "
-                    "level=%.2f, speed capped at factor %.2f\n",
-                    rid, count, road->capacity,
-                    road->congestion_level, factor);
-         }
- 
-         /* Track max queue length */
-         if (count > road->max_queue_observed) {
-             road->max_queue_observed = count;
-         }
-         if (count > metrics.max_queue_length) {
-             metrics.max_queue_length = count;
-         }
-     }
- }
- 
- /* ============================================================
-  *  RECORD METRICS
-  */
- void recordMetrics(void) {
-     /* avg waiting time */
-     if (metrics.total_vehicles_completed > 0) {
-         metrics.avg_waiting_time =
-             (float)total_waiting_sum / metrics.total_vehicles_completed;
-     }
- 
-     /* avg emergency response time */
-     if (metrics.emergency_vehicles_handled > 0) {
-         metrics.avg_emergency_response_time =
-             (float)metrics.total_emergency_response_sum /
-             metrics.emergency_vehicles_handled;
-     }
- }
- 
- /* ============================================================
-  *  JSON OUTPUT
-  *  Writes the snapshot for the current time step into the file.
-  *  On time step 1  : opens the file fresh and writes the opening bracket.
-  *  On every step   : appends one snapshot object.
-  *  After last step : the caller closes the array and the file.
-  */
- static FILE *json_fp = NULL;   /* kept open across all time steps */
- 
- static void openJSON(void) {
-     json_fp = fopen(JSON_FILE, "w");
-     if (!json_fp) { perror("fopen data.json"); return; }
-     /* Start the top-level array that will hold one object per time step */
-     fprintf(json_fp, "[\n");
- }
- 
- static void writeJSON(void) {
-     if (!json_fp) return;
- 
-     /* Separate objects with a comma, but not before the very first one */
-     if (current_time > 1) {
-         fprintf(json_fp, ",\n");
-     }
- 
-     fprintf(json_fp, "  {\n");
-     fprintf(json_fp, "    \"time\": %d,\n", current_time);
- 
-     /* --- vehicles active this step --- */
-     fprintf(json_fp, "    \"vehicles\": [\n");
-     int first = 1;
-     for (int i = 0; i < next_vehicle_id - 1; i++) {
-         Vehicle *v = &vehicles[i];
-         if (!v->active) continue;
-         if (!first) fprintf(json_fp, ",\n");
-         fprintf(json_fp,
-             "      { \"id\": %d, \"road\": %d, \"position\": %d,"
-             " \"speed\": %d, \"waiting\": %d, \"type\": \"%s\" }",
-             v->id, v->current_road, v->position,
-             v->current_speed, v->waiting_time,
-             v->type == EMERGENCY ? "emergency" : "normal");
-         first = 0;
-     }
-     fprintf(json_fp, "\n    ],\n");
- 
-     /* --- signal states --- */
-     fprintf(json_fp, "    \"signals\": [\n");
-     int sfirst = 1;
-     for (int i = 0; i < num_intersections; i++) {
-         Intersection *inter = &intersections[i];
-         for (int ii = 0; ii < inter->num_incoming; ii++) {
-             int rid = inter->incoming_roads[ii];
-             const char *state;
-             if (inter->emergency_override > 0) {
-                 state = (inter->emergency_road == rid) ? "GREEN" : "RED";
-             } else {
-                 state = (inter->current_signal_index == ii) ? "GREEN" : "RED";
-             }
-             if (!sfirst) fprintf(json_fp, ",\n");
-             fprintf(json_fp,
-                 "      { \"intersection\": %d, \"road\": %d, \"state\": \"%s\" }",
-                 i, rid, state);
-             sfirst = 0;
-         }
-     }
-     fprintf(json_fp, "\n    ],\n");
- 
-     /* --- road stats --- */
-     fprintf(json_fp, "    \"roads\": [\n");
-     for (int i = 0; i < num_roads; i++) {
-         if (i > 0) fprintf(json_fp, ",\n");
-         fprintf(json_fp,
-             "      { \"id\": %d, \"vehicle_count\": %d,"
-             " \"capacity\": %d, \"congestion_level\": %.2f,"
-             " \"max_speed\": %d }",
-             i, roads[i].current_vehicle_count,
-             roads[i].capacity, roads[i].congestion_level,
-             roads[i].max_speed);
-     }
-     fprintf(json_fp, "\n    ],\n");
- 
-     /* --- metrics snapshot --- */
-     fprintf(json_fp,
-         "    \"metrics\": {\n"
-         "      \"completed\": %d,\n"
-         "      \"avg_waiting_time\": %.2f,\n"
-         "      \"max_queue_length\": %d,\n"
-         "      \"emergency_handled\": %d\n"
-         "    }\n",
-         metrics.total_vehicles_completed,
-         metrics.avg_waiting_time,
-         metrics.max_queue_length,
-         metrics.emergency_vehicles_handled);
- 
-     fprintf(json_fp, "  }");   /* no newline: comma or closing bracket comes next */
-     fflush(json_fp);           /* flush after every step so file is always readable */
- }
- 
- static void closeJSON(void) {
-     if (!json_fp) return;
-     fprintf(json_fp, "\n]\n");  /* close the top-level array */
-     fclose(json_fp);
-     json_fp = NULL;
- }
- 
- /* ============================================================
-  *  GENERATE FINAL REPORT
-  */
- void generateReport(void) {
-     printf("\n");
-     printf("TRAFFIC SIMULATION FINAL REPORT\n");
-     printf("Simulation duration  : %d time steps\n", SIM_DURATION);
-     printf("Total vehicles added : %d\n", next_vehicle_id - 1);
-     printf("Vehicles completed   : %d\n", metrics.total_vehicles_completed);
-     printf("Avg waiting time     : %.2f steps\n", metrics.avg_waiting_time);
-     printf("Max queue length     : %d vehicles\n", metrics.max_queue_length);
-     printf("Emergency handled    : %d\n", metrics.emergency_vehicles_handled);
-     printf("Avg emergency resp   : %.2f steps\n", metrics.avg_emergency_response_time);
-     printf("Per road congestion levels\n");
-     for (int i = 0; i < num_roads; i++) {
-         printf("  Road %d  congestion %.2f  max queue %d  passed %d\n",
-                i,
-                roads[i].congestion_level,
-                roads[i].max_queue_observed,
-                roads[i].total_passed);
-     }
-     printf("End of report\n");
- }
- 
- /* ============================================================
-  *  MAIN LOOP
-  */
- int main(void) {
-     initializeSimulation();
- 
-     /* Open data.json once and write the opening bracket */
-     openJSON();
- 
-     for (current_time = 1; current_time <= SIM_DURATION; current_time++) {
-         printf("\nTIME STEP %d of %d\n", current_time, SIM_DURATION);
- 
-         updateSignals();
-         addVehicles();
-         moveVehicles();
-         enforceSafeDistance();
-         handleEmergency();
-         detectSpillback();
-         updateCongestion();
-         recordMetrics();
-         writeJSON();   /* appends this step's snapshot to the open file */
- 
-         printf("[STEP %d] Active %d  Completed %d  Max queue %d\n",
-                current_time,
-                next_vehicle_id - 1 - metrics.total_vehicles_completed,
-                metrics.total_vehicles_completed,
-                metrics.max_queue_length);
-     }
- 
-     /* Close the JSON array and the file */
-     closeJSON();
- 
-     generateReport();
-     printf("\nSimulation complete. All %d time steps written to %s\n",
-            SIM_DURATION, JSON_FILE);
-     return 0;
- }
+#define MAX_ROADS           50
+#define MAX_INTERSECTIONS   20
+#define MAX_VEHICLES        1000
+#define QUEUE_CAPACITY      150
+#define SAFE_DISTANCE       10
+#define GLOBAL_MAX_SPEED    60
+#define MAX_SPAWN_RULES     20
+
+#define MIN_GREEN_TICKS     3
+#define MAX_RED_TICKS       20
+#define CONGESTION_PENALTY  50.0f
+
+typedef enum { NORMAL = 0, EMERGENCY = 1 } VehicleType;
+typedef enum { RED = 0, GREEN = 1, YELLOW = 2 } SignalState;
+
+typedef struct {
+    int id;
+    int entry_time;
+    int source_road;
+    int destination_road;
+    int max_speed;
+    int current_speed;
+    VehicleType type;
+    int waiting_time;
+    int position;
+    int current_road;
+    int transferred_at_time;
+    int active;
+    int exit_time;
+    int route[MAX_ROADS];
+    int route_length;
+    int route_index;
+} Vehicle;
+
+typedef struct {
+    int data[QUEUE_CAPACITY];
+    int head;
+    int tail;
+    int count;
+} Queue;
+
+typedef struct {
+    int id;
+    int capacity;
+    int max_speed;
+    int congestion_threshold;
+    int length;
+    int current_vehicle_count;
+    int connected_intersection_in;
+    int connected_intersection_out;
+
+    int max_queue_observed;
+    float congestion_level;
+    int total_passed;
+    
+    int red_wait_ticks;
+    int was_congested;
+    int was_full;
+
+    Queue vehicle_queue;
+} Road;
+
+typedef struct {
+    int id;
+    int incoming_roads[MAX_ROADS];
+    int num_incoming;
+    int outgoing_roads[MAX_ROADS];
+    int num_outgoing;
+    int current_signal_index;
+    int timer;
+    int current_green_duration; // Adaptive
+    int emergency_override;
+    int emergency_road;
+} Intersection;
+
+typedef struct {
+    int source_road;
+    int dest_road;
+    int weight;
+} SpawnRule;
+
+typedef struct {
+    int total_vehicles_completed;
+    float avg_waiting_time;
+    int max_queue_length;
+    float congestion_per_road[MAX_ROADS];
+    int emergency_vehicles_handled;
+    float avg_emergency_response_time;
+    int total_emergency_response_sum;
+} Metrics;
+
+#define MAX_EVENTS 50
+typedef struct {
+    char type[32];
+    char severity[16];
+    int road;
+    char message[128];
+    int time;
+} Event;
+
+static Road          roads[MAX_ROADS];
+static Intersection  intersections[MAX_INTERSECTIONS];
+static Vehicle       vehicles[MAX_VEHICLES];
+static SpawnRule     spawn_rules[MAX_SPAWN_RULES];
+static Metrics       metrics;
+
+static Event         event_log[MAX_EVENTS];
+static int           event_count = 0;
+static int           event_head = 0;
+
+static int num_roads = 0;
+static int num_intersections = 0;
+static int num_spawn_rules = 0;
+static int next_vehicle_id = 1;
+static int current_time = 0;
+static int total_waiting_sum = 0;
+
+static int route_cache[MAX_ROADS][MAX_ROADS][MAX_ROADS];
+static int route_cache_lengths[MAX_ROADS][MAX_ROADS];
+
+// Event Logger
+void addEvent(const char* type, const char* severity, int road, const char* message) {
+    Event* e = &event_log[event_head];
+    strncpy(e->type, type, sizeof(e->type)-1);
+    strncpy(e->severity, severity, sizeof(e->severity)-1);
+    e->road = road;
+    strncpy(e->message, message, sizeof(e->message)-1);
+    e->time = current_time;
+    
+    event_head = (event_head + 1) % MAX_EVENTS;
+    if(event_count < MAX_EVENTS) event_count++;
+}
+
+// Queue Helpers
+static void queue_init(Queue *q) { q->head = 0; q->tail = 0; q->count = 0; memset(q->data, -1, sizeof(q->data)); }
+static int queue_push(Queue *q, int vid) { if (q->count >= QUEUE_CAPACITY) return 0; q->data[q->tail] = vid; q->tail = (q->tail + 1) % QUEUE_CAPACITY; q->count++; return 1; }
+static int queue_peek(const Queue *q) { if (q->count == 0) return -1; return q->data[q->head]; }
+static void queue_remove(Queue *q, int vid) { Queue tmp; queue_init(&tmp); for (int i = 0; i < q->count; i++) { int v = q->data[(q->head + i) % QUEUE_CAPACITY]; if (v != vid) queue_push(&tmp, v); } *q = tmp; }
+static void queue_push_front(Queue *q, int vid) { if (q->count >= QUEUE_CAPACITY) return; q->head = (q->head - 1 + QUEUE_CAPACITY) % QUEUE_CAPACITY; q->data[q->head] = vid; q->count++; }
+static void queue_insert_at(Queue *q, int index, int vid) { if (q->count >= QUEUE_CAPACITY) return; if (index <= 0) { queue_push_front(q, vid); return; } if (index >= q->count) { queue_push(q, vid); return; } Queue tmp; queue_init(&tmp); for (int i = 0; i < q->count; i++) { if (i == index) queue_push(&tmp, vid); queue_push(&tmp, q->data[(q->head + i) % QUEUE_CAPACITY]); } *q = tmp; }
+
+char* readFile(const char* filename) {
+    FILE *f = fopen(filename, "rb");
+    if(!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long fsize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *string = malloc(fsize + 1);
+    fread(string, 1, fsize, f);
+    fclose(f);
+    string[fsize] = 0;
+    return string;
+}
+
+// Dijkstra Algorithm
+void compute_dijkstra(int source, int dest, int* route_out, int* length_out, int use_dynamic_weights) {
+    float dist[MAX_ROADS];
+    int prev[MAX_ROADS];
+    int visited[MAX_ROADS];
+    
+    for(int i=0; i<num_roads; i++) {
+        dist[i] = 1e9;
+        prev[i] = -1;
+        visited[i] = 0;
+    }
+    dist[source] = 0;
+    
+    for(int count = 0; count < num_roads; count++) {
+        float min_dist = 1e9;
+        int u = -1;
+        for(int i=0; i<num_roads; i++) {
+            if(!visited[i] && dist[i] < min_dist) {
+                min_dist = dist[i];
+                u = i;
+            }
+        }
+        if(u == -1 || u == dest) break;
+        visited[u] = 1;
+        
+        int inter_id = roads[u].connected_intersection_out;
+        if(inter_id >= 0 && inter_id < num_intersections) {
+            Intersection* inter = &intersections[inter_id];
+            for(int j=0; j<inter->num_outgoing; j++) {
+                int v = inter->outgoing_roads[j];
+                if(!visited[v]) {
+                    float cost = roads[v].length;
+                    if(use_dynamic_weights && roads[v].congestion_level > 0.6) {
+                        cost += roads[v].congestion_level * CONGESTION_PENALTY;
+                    }
+                    if(dist[u] + cost < dist[v]) {
+                        dist[v] = dist[u] + cost;
+                        prev[v] = u;
+                    }
+                }
+            }
+        }
+    }
+    
+    if(prev[dest] == -1 && source != dest) {
+        *length_out = 0;
+        return;
+    }
+    
+    int temp_route[MAX_ROADS];
+    int len = 0;
+    int curr = dest;
+    while(curr != -1) {
+        temp_route[len++] = curr;
+        curr = prev[curr];
+    }
+    
+    for(int i=0; i<len; i++) {
+        route_out[i] = temp_route[len - 1 - i];
+    }
+    *length_out = len;
+}
+
+void precompute_static_routes() {
+    for(int i=0; i<num_roads; i++) {
+        for(int j=0; j<num_roads; j++) {
+            compute_dijkstra(i, j, route_cache[i][j], &route_cache_lengths[i][j], 0);
+        }
+    }
+    printf("[INIT] Static routes precomputed.\n");
+}
+
+void loadMap(const char* filename) {
+    char* json_str = readFile(filename);
+    if(!json_str) { printf("Error reading %s\n", filename); exit(1); }
+    
+    cJSON *json = cJSON_Parse(json_str);
+    if(!json) { printf("Error parsing JSON\n"); exit(1); }
+    
+    cJSON *roads_array = cJSON_GetObjectItem(json, "roads");
+    num_roads = cJSON_GetArraySize(roads_array);
+    for(int i=0; i<num_roads; i++) {
+        cJSON *r = cJSON_GetArrayItem(roads_array, i);
+        roads[i].id = cJSON_GetObjectItem(r, "id")->valueint;
+        roads[i].capacity = cJSON_GetObjectItem(r, "capacity")->valueint;
+        roads[i].max_speed = cJSON_GetObjectItem(r, "max_speed")->valueint;
+        roads[i].congestion_threshold = cJSON_GetObjectItem(r, "congestion_threshold")->valueint;
+        roads[i].length = cJSON_GetObjectItem(r, "length")->valueint;
+        roads[i].connected_intersection_in = cJSON_GetObjectItem(r, "inter_in")->valueint;
+        roads[i].connected_intersection_out = cJSON_GetObjectItem(r, "inter_out")->valueint;
+        roads[i].current_vehicle_count = 0;
+        roads[i].max_queue_observed = 0;
+        roads[i].congestion_level = 0.0f;
+        roads[i].total_passed = 0;
+        roads[i].red_wait_ticks = 0;
+        roads[i].was_congested = 0;
+        roads[i].was_full = 0;
+        queue_init(&roads[i].vehicle_queue);
+    }
+    
+    cJSON *inters = cJSON_GetObjectItem(json, "intersections");
+    num_intersections = cJSON_GetArraySize(inters);
+    for(int i=0; i<num_intersections; i++) {
+        cJSON *in = cJSON_GetArrayItem(inters, i);
+        intersections[i].id = cJSON_GetObjectItem(in, "id")->valueint;
+        
+        cJSON *inc = cJSON_GetObjectItem(in, "incoming");
+        intersections[i].num_incoming = cJSON_GetArraySize(inc);
+        for(int j=0; j<intersections[i].num_incoming; j++) {
+            intersections[i].incoming_roads[j] = cJSON_GetArrayItem(inc, j)->valueint;
+        }
+        
+        cJSON *outg = cJSON_GetObjectItem(in, "outgoing");
+        intersections[i].num_outgoing = cJSON_GetArraySize(outg);
+        for(int j=0; j<intersections[i].num_outgoing; j++) {
+            intersections[i].outgoing_roads[j] = cJSON_GetArrayItem(outg, j)->valueint;
+        }
+        
+        intersections[i].current_signal_index = 0;
+        intersections[i].timer = 0;
+        intersections[i].current_green_duration = MIN_GREEN_TICKS;
+        intersections[i].emergency_override = 0;
+        intersections[i].emergency_road = -1;
+    }
+    
+    cJSON *rules = cJSON_GetObjectItem(json, "spawnRules");
+    num_spawn_rules = cJSON_GetArraySize(rules);
+    for(int i=0; i<num_spawn_rules; i++) {
+        cJSON *sr = cJSON_GetArrayItem(rules, i);
+        spawn_rules[i].source_road = cJSON_GetObjectItem(sr, "source")->valueint;
+        spawn_rules[i].dest_road = cJSON_GetObjectItem(sr, "dest")->valueint;
+        spawn_rules[i].weight = cJSON_GetObjectItem(sr, "weight")->valueint;
+    }
+    
+    memset(vehicles, 0, sizeof(vehicles));
+    memset(&metrics, 0, sizeof(metrics));
+    srand(time(NULL));
+    
+    cJSON_Delete(json);
+    free(json_str);
+    
+    precompute_static_routes();
+    printf("[INIT] Map loaded: %d roads, %d intersections\n", num_roads, num_intersections);
+}
+
+// Signal Logic with Queue-Based Adaptive Timing & Starvation Prevention
+void updateSignals() {
+    for (int i = 0; i < num_intersections; i++) {
+        Intersection *inter = &intersections[i];
+        
+        if (inter->emergency_override > 0) {
+            inter->emergency_override--;
+            continue;
+        }
+        
+        // Starvation Prevention check
+        int forced_switch = -1;
+        for(int k=0; k<inter->num_incoming; k++) {
+            int rid = inter->incoming_roads[k];
+            if(k != inter->current_signal_index) {
+                roads[rid].red_wait_ticks++;
+                if(roads[rid].red_wait_ticks >= MAX_RED_TICKS && roads[rid].vehicle_queue.count > 0) {
+                    forced_switch = k;
+                }
+            } else {
+                roads[rid].red_wait_ticks = 0;
+            }
+        }
+        
+        inter->timer++;
+        int switch_signal = 0;
+        
+        if(forced_switch >= 0 && inter->timer >= MIN_GREEN_TICKS) {
+            switch_signal = 1;
+            inter->current_signal_index = forced_switch;
+        } else if (inter->timer >= inter->current_green_duration) {
+            switch_signal = 1;
+            inter->current_signal_index = (inter->current_signal_index + 1) % inter->num_incoming;
+        }
+        
+        if(switch_signal) {
+            inter->timer = 0;
+            int new_rid = inter->incoming_roads[inter->current_signal_index];
+            roads[new_rid].red_wait_ticks = 0;
+            int q_len = roads[new_rid].vehicle_queue.count;
+            if(q_len <= 3) inter->current_green_duration = 3;
+            else if(q_len <= 8) inter->current_green_duration = 5;
+            else inter->current_green_duration = 8;
+        }
+    }
+}
+
+static int road_has_green(int rid) {
+    int iid = roads[rid].connected_intersection_out;
+    if (iid < 0 || iid >= num_intersections) return 1;
+    Intersection *inter = &intersections[iid];
+    if (inter->emergency_override > 0) return (inter->emergency_road == rid);
+    return (inter->incoming_roads[inter->current_signal_index] == rid);
+}
+
+// Probabilistic Spawn
+void addVehicles() {
+    int total_weight = 0;
+    for(int i=0; i<num_spawn_rules; i++) total_weight += spawn_rules[i].weight;
+    if(total_weight == 0) return;
+    
+    // Spawn 1 to 3 normal vehicles
+    int spawns = 1 + rand() % 3;
+    int add_emergency = (rand() % 100 < 5); // 5% chance
+    
+    for(int a=0; a<spawns + add_emergency; a++) {
+        if(next_vehicle_id >= MAX_VEHICLES) break;
+        
+        int r = rand() % total_weight;
+        int rule_idx = 0;
+        for(int i=0; i<num_spawn_rules; i++) {
+            r -= spawn_rules[i].weight;
+            if(r < 0) { rule_idx = i; break; }
+        }
+        
+        int src = spawn_rules[rule_idx].source_road;
+        int dst = spawn_rules[rule_idx].dest_road;
+
+        if(route_cache_lengths[src][dst] == 0) continue;
+        if(roads[src].current_vehicle_count >= roads[src].capacity) continue;
+        
+        Vehicle *v = &vehicles[next_vehicle_id - 1];
+        v->id = next_vehicle_id++;
+        v->entry_time = current_time;
+        v->source_road = src;
+        v->destination_road = dst;
+        v->max_speed = roads[src].max_speed;
+        v->current_speed = v->max_speed;
+        v->waiting_time = 0;
+        v->position = 0;
+        v->current_road = src;
+        v->transferred_at_time = -1;
+        v->active = 1;
+        v->type = (a == spawns) ? EMERGENCY : NORMAL;
+        
+        // Cache initial route
+        memcpy(v->route, route_cache[src][dst], sizeof(int) * route_cache_lengths[src][dst]);
+        v->route_length = route_cache_lengths[src][dst];
+        v->route_index = 0;
+        
+        queue_push(&roads[src].vehicle_queue, v->id);
+        roads[src].current_vehicle_count++;
+        
+        if (v->type == EMERGENCY) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Emergency vehicle %d deployed on Road %d", v->id, src);
+            addEvent("emergency", "high", src, msg);
+        }
+    }
+}
+
+void moveVehicles() {
+    for (int rid = 0; rid < num_roads; rid++) {
+        Road *road = &roads[rid];
+        Queue *q = &road->vehicle_queue;
+        if (q->count == 0) continue;
+        
+        int has_green = road_has_green(rid);
+        
+        for (int qi = 0; qi < q->count; qi++) {
+            int vid = q->data[(q->head + qi) % QUEUE_CAPACITY];
+            if (vid < 1 || vid > MAX_VEHICLES) continue;
+            Vehicle *v = &vehicles[vid - 1];
+            if (!v->active) continue;
+            
+            if (v->transferred_at_time == current_time) continue;
+            
+            int spd = (v->current_speed > 0) ? v->current_speed : roads[rid].max_speed;
+            
+            if (qi == 0 && !has_green) {
+                int remaining = road->length - v->position;
+                if (remaining <= 0) spd = 0;
+                else if (spd > remaining) spd = remaining;
+            }
+            
+            if (qi > 0) {
+                int front_vid = q->data[(q->head + qi - 1) % QUEUE_CAPACITY];
+                Vehicle *front = &vehicles[front_vid - 1];
+                int gap = front->position - v->position;
+                if (gap <= SAFE_DISTANCE) spd = 0;
+                else if (spd > gap - SAFE_DISTANCE) spd = gap - SAFE_DISTANCE;
+            }
+            
+            if (spd <= 0) {
+                v->waiting_time++;
+                v->current_speed = 0;
+                continue;
+            }
+            
+            v->position += spd;
+            if (v->position > road->length) v->position = road->length;
+            v->current_speed = spd;
+            
+            if (v->position >= road->length) {
+                int removed = 0;
+                if (qi == 0 && !has_green) {
+                    v->position = road->length;
+                    v->current_speed = 0;
+                    v->waiting_time++;
+                    continue;
+                }
+                
+                if (rid == v->destination_road || v->route_index + 1 >= v->route_length) {
+                    v->active = 0;
+                    queue_remove(q, vid);
+                    road->current_vehicle_count--;
+                    removed = 1;
+                    road->total_passed++;
+                    metrics.total_vehicles_completed++;
+                    total_waiting_sum += v->waiting_time;
+                    if(v->type == EMERGENCY) {
+                        metrics.emergency_vehicles_handled++;
+                    }
+                } else {
+                    int next_rid = v->route[v->route_index + 1];
+                    
+                    // Dynamic Reroute Check
+                    if(roads[next_rid].congestion_level > 0.8) {
+                        int saved_route[MAX_ROADS];
+                        int saved_length = v->route_length;
+                        int saved_index  = v->route_index;
+                        memcpy(saved_route, v->route, sizeof(int) * v->route_length);
+
+                        int new_length = 0;
+                        compute_dijkstra(rid, v->destination_road, v->route, &new_length, 1);
+
+                        if (new_length > 1) {
+                            v->route_length = new_length;
+                            v->route_index  = 0;
+                            next_rid = v->route[1];
+                            static int last_reroute_time[MAX_ROADS];
+                            if (last_reroute_time[rid] != current_time) {
+                                char msg[128];
+                                snprintf(msg, sizeof(msg), "Dynamic routing circumventing Road %d", next_rid);
+                                addEvent("reroute", "medium", next_rid, msg);
+                                last_reroute_time[rid] = current_time;
+                            }
+                        } else {
+                            memcpy(v->route, saved_route, sizeof(int) * saved_length);
+                            v->route_length = saved_length;
+                            v->route_index  = saved_index;
+                        }
+                    }
+                    
+                    if (roads[next_rid].current_vehicle_count < roads[next_rid].capacity) {
+                        queue_remove(q, vid);
+                        road->current_vehicle_count--;
+                        removed = 1;
+                        v->position = 0;
+                        v->current_speed = roads[next_rid].max_speed;
+                        v->current_road = next_rid;
+                        v->transferred_at_time = current_time;
+                        v->route_index++;
+                        queue_push(&roads[next_rid].vehicle_queue, vid);
+                        roads[next_rid].current_vehicle_count++;
+                    } else {
+                        v->position = road->length;
+                        v->current_speed = 0;
+                        v->waiting_time++;
+                    }
+                }
+                if (removed) qi--;
+            }
+        }
+    }
+}
+
+void enforceSafeDistance() {
+    for (int rid = 0; rid < num_roads; rid++) {
+        Queue *q = &roads[rid].vehicle_queue;
+        if (q->count < 2) continue;
+        for (int qi = 1; qi < q->count; qi++) {
+            int vid = q->data[(q->head + qi) % QUEUE_CAPACITY];
+            int front_vid = q->data[(q->head + qi - 1) % QUEUE_CAPACITY];
+            Vehicle *v = &vehicles[vid - 1];
+            Vehicle *front = &vehicles[front_vid - 1];
+            if (!v->active || !front->active) continue;
+            if (v->transferred_at_time == current_time || front->transferred_at_time == current_time) continue;
+            if (front->type == EMERGENCY && v->type != EMERGENCY) {
+                if (v->current_speed > 0) v->current_speed = 0;
+                v->waiting_time++;
+                continue;
+            }
+            int gap = front->position - v->position;
+            if (gap < SAFE_DISTANCE && gap >= 0) {
+                int new_pos = front->position - SAFE_DISTANCE;
+                if (new_pos < 0) new_pos = 0;
+                if (v->position > new_pos) v->position = new_pos;
+                v->current_speed = 0;
+                v->waiting_time++;
+            } else if (gap < 0) {
+                v->position = (front->position - SAFE_DISTANCE > 0) ? front->position - SAFE_DISTANCE : 0;
+                v->current_speed = 0;
+                v->waiting_time++;
+            }
+        }
+    }
+}
+
+void handleEmergency() {
+    for (int rid = 0; rid < num_roads; rid++) {
+        Queue *q = &roads[rid].vehicle_queue;
+        if (q->count == 0) continue;
+        for (int qi = 1; qi < q->count; qi++) {
+            int vid = q->data[(q->head + qi) % QUEUE_CAPACITY];
+            Vehicle *v = &vehicles[vid - 1];
+            if (!v->active || v->type != EMERGENCY) continue;
+            
+            int target_index = (qi > 0) ? qi - 1 : qi;
+            queue_remove(q, vid);
+            queue_insert_at(q, target_index, vid);
+            
+            int boosted = roads[rid].max_speed + (roads[rid].max_speed / 3);
+            if (boosted > GLOBAL_MAX_SPEED) boosted = GLOBAL_MAX_SPEED;
+            v->current_speed = boosted;
+            
+            int iid = roads[rid].connected_intersection_out;
+            if (iid >= 0 && iid < num_intersections) {
+                if (intersections[iid].emergency_override <= 0) {
+                    char msg[128];
+                    snprintf(msg, sizeof(msg), "Emergency override activated at Intersection I%d for Road R%d", iid, rid);
+                    addEvent("emergency", "critical", rid, msg);
+                }
+                intersections[iid].emergency_override = 3;
+                intersections[iid].emergency_road = rid;
+            }
+            break;
+        }
+    }
+}
+
+void detectSpillback() {
+    for (int rid = 0; rid < num_roads; rid++) {
+        Road *road = &roads[rid];
+        if (road->current_vehicle_count >= road->capacity) {
+            if (!road->was_full) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Spillback detected on Road R%d", rid);
+                addEvent("spillback", "critical", rid, msg);
+                road->was_full = 1;
+            }
+            int iid = road->connected_intersection_in;
+            if (iid >= 0 && iid < num_intersections) {
+                Intersection *inter = &intersections[iid];
+                for (int ii = 0; ii < inter->num_incoming; ii++) {
+                    int upstream_rid = inter->incoming_roads[ii];
+                    Queue *uq = &roads[upstream_rid].vehicle_queue;
+                    if (uq->count > 0) {
+                        int front_vid = queue_peek(uq);
+                        Vehicle *fv = &vehicles[front_vid - 1];
+                        if (fv->active) { fv->current_speed = 0; fv->waiting_time++; }
+                    }
+                }
+            }
+        } else {
+            road->was_full = 0;
+        }
+    }
+}
+
+void updateCongestion() {
+    for (int rid = 0; rid < num_roads; rid++) {
+        Road *road = &roads[rid];
+        int count = road->current_vehicle_count;
+        road->congestion_level = (float)count / (float)road->capacity;
+        
+        if (road->congestion_level > 0.8f) {
+            if (!road->was_congested) {
+                char msg[128];
+                snprintf(msg, sizeof(msg), "Road R%d congestion exceeded 80%%", rid);
+                addEvent("congestion", "high", rid, msg);
+                road->was_congested = 1;
+            }
+        } else if (road->congestion_level <= 0.6f) {
+            road->was_congested = 0;
+        }
+        
+        if (count > road->congestion_threshold) {
+            float factor = 1.0f - (road->congestion_level * 0.5f);
+            Queue *q = &road->vehicle_queue;
+            for (int qi = 0; qi < q->count; qi++) {
+                int vid = q->data[(q->head + qi) % QUEUE_CAPACITY];
+                Vehicle *v = &vehicles[vid - 1];
+                if (!v->active) continue;
+                int new_spd = (int)(road->max_speed * factor);
+                if (new_spd < 1) new_spd = 1;
+                if (v->current_speed > new_spd) v->current_speed = new_spd;
+                v->waiting_time++;
+            }
+        }
+    }
+}
+
+void writeStateJson() {
+    FILE *f = fopen("state.json", "w");
+    if(!f) return;
+    
+    fprintf(f, "{\n  \"time\": %d,\n", current_time);
+    fprintf(f, "  \"vehicles\": [\n");
+    int first = 1;
+    for (int i = 0; i < next_vehicle_id - 1; i++) {
+        Vehicle *v = &vehicles[i];
+        if (!v->active) continue;
+        if (!first) fprintf(f, ",\n");
+        fprintf(f, "    { \"id\": %d, \"road\": %d, \"position\": %d, \"speed\": %d, \"type\": \"%s\" }",
+            v->id, v->current_road, v->position, v->current_speed, v->type == EMERGENCY ? "emergency" : "normal");
+        first = 0;
+    }
+    fprintf(f, "\n  ],\n  \"signals\": [\n");
+    int sfirst = 1;
+    for (int i = 0; i < num_intersections; i++) {
+        Intersection *inter = &intersections[i];
+        for (int ii = 0; ii < inter->num_incoming; ii++) {
+            int rid = inter->incoming_roads[ii];
+            const char *state = "RED";
+            if (inter->emergency_override > 0) state = (inter->emergency_road == rid) ? "GREEN" : "RED";
+            else state = (inter->current_signal_index == ii) ? "GREEN" : "RED";
+            
+            if (!sfirst) fprintf(f, ",\n");
+            fprintf(f, "    { \"intersection\": %d, \"road\": %d, \"state\": \"%s\" }", i, rid, state);
+            sfirst = 0;
+        }
+    }
+    fprintf(f, "\n  ],\n  \"roads\": [\n");
+    for (int i = 0; i < num_roads; i++) {
+        if (i > 0) fprintf(f, ",\n");
+        fprintf(f, "    { \"id\": %d, \"vehicle_count\": %d, \"congestion_level\": %.2f }",
+            i, roads[i].current_vehicle_count, roads[i].congestion_level);
+    }
+    
+    if(metrics.total_vehicles_completed > 0) {
+        metrics.avg_waiting_time = (float)total_waiting_sum / metrics.total_vehicles_completed;
+    }
+    
+    fprintf(f, "\n  ],\n  \"events\": [\n");
+    int efirst = 1;
+    for (int i = 0; i < event_count; i++) {
+        int idx = (event_count < MAX_EVENTS) ? i : (event_head + i) % MAX_EVENTS;
+        Event *e = &event_log[idx];
+        if (!efirst) fprintf(f, ",\n");
+        fprintf(f, "    { \"type\": \"%s\", \"severity\": \"%s\", \"road\": %d, \"message\": \"%s\", \"time\": %d }",
+                e->type, e->severity, e->road, e->message, e->time);
+        efirst = 0;
+    }
+    
+    fprintf(f, "\n  ],\n  \"metrics\": {\n    \"completed\": %d,\n    \"avg_waiting_time\": %.2f,\n    \"emergency_handled\": %d\n  }\n}\n",
+        metrics.total_vehicles_completed, metrics.avg_waiting_time, metrics.emergency_vehicles_handled);
+    fclose(f);
+}
+
+int main(int argc, char** argv) {
+    if(argc < 2) {
+        printf("Usage: ./sim <map.json>\n");
+        return 1;
+    }
+    
+    loadMap(argv[1]);
+    
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "cp %s static_map.json", argv[1]);
+    system(cmd);
+    
+    printf("Simulation running. Writing to state.json continuously...\n");
+    
+    while(1) {
+        current_time++;
+        
+        updateSignals();
+        addVehicles();
+        moveVehicles();
+        enforceSafeDistance();
+        handleEmergency();
+        detectSpillback();
+        updateCongestion();
+        writeStateJson();
+        
+        usleep(100000); // 100ms
+    }
+    return 0;
+}
