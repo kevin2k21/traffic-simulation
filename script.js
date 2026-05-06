@@ -150,7 +150,7 @@ document.querySelectorAll('.speed-btn').forEach(btn => {
     });
     btn.classList.add('active');
     btn.setAttribute('aria-pressed', 'true');
-    simSpeed = parseInt(btn.dataset.speed, 10);
+    simSpeed = parseFloat(btn.dataset.speed);
     if (simRunning && !simPaused) schedulePoll();
   });
 });
